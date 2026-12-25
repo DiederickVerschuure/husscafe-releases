@@ -162,6 +162,8 @@ jobs:
           f=payload/HussCafe-Setup.exe
           printf '{"version":"%s","windows":{"url":"%s","size":%s,"sha256":"%s"}}\n' "$v" "https://github.com/$GITHUB_REPOSITORY/releases/download/v$v/HussCafe-Setup.exe" "$(stat -c %s $f)" "$(sha256sum $f | cut -d' ' -f1)" > latest.json
           python3 -m json.tool latest.json
+          # The link for Macs keeps working with the version before this one, until the Mac job replaces it.
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern HussCafe.dmg || true
           # Hidden until every file is there.
-          gh release create "v$v" --repo "$GITHUB_REPOSITORY" --target main --draft --title "HussCafe $v" --notes "Windows: HussCafe-Setup.exe. Mac: HussCafe.dmg. The other files are for automatic updates." $f latest.json
+          gh release create "v$v" --repo "$GITHUB_REPOSITORY" --target main --draft --title "HussCafe $v" --notes "Windows: HussCafe-Setup.exe. Mac: HussCafe.dmg. The other files are for automatic updates." $f latest.json $(ls HussCafe.dmg 2>/dev/null || true)
           gh release edit "v$v" --repo "$GITHUB_REPOSITORY" --draft=false --latest
