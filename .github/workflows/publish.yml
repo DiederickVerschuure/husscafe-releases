@@ -124,9 +124,9 @@ jobs:
           for i in 1 2 3; do hdiutil create -volname HussCafe -srcfolder box -ov -format UDRW raw.dmg && break; sleep 5; done
           # The disk gets the icon of the game too. Without it is no disaster.
           mkdir disk
-          hdiutil attach raw.dmg -nobrowse -mountpoint disk
+          hdiutil attach raw.dmg -nobrowse -mountpoint "$PWD/disk"
           SetFile -a C disk && GetFileInfo -a disk || true
-          for i in 1 2 3 4 5; do hdiutil detach disk && break; sleep 3; done
+          for i in 1 2 3 4 5; do hdiutil detach "$PWD/disk" && break; sleep 3; done
           hdiutil convert raw.dmg -format UDZO -ov -o HussCafe.dmg
           hdiutil verify HussCafe.dmg
           ls -l HussCafe.dmg
