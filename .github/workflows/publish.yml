@@ -70,8 +70,12 @@ jobs:
           # Not the code of gh, which fails when there is no release yet.
           exit 0
   mac:
-    # The newer kind (macos-latest) had such a queue that jobs were dropped. The app is made for both kinds.
-    runs-on: macos-15-intel
+    # Either kind can have such a queue that jobs are dropped. The first one that gets its turn sends the game out.
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.kind }}
     timeout-minutes: 25
     env:
       GH_TOKEN: ${{ github.token }}
@@ -133,8 +137,9 @@ jobs:
           v=$(cat payload/version.txt)
           # The Windows job makes the release. No Mac player gets anything before that.
           for i in $(seq 40); do gh release view "v$v" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && break; sleep 15; done
-          gh release upload "v$v" --repo "$GITHUB_REPOSITORY" --clobber HussCafe.dmg payload/HussCafe-macos.zip
           gh release download "v$v" --repo "$GITHUB_REPOSITORY" --pattern latest.json --clobber
+          if grep -q macos latest.json; then echo "$v is already out for Macs"; exit; fi
+          gh release upload "v$v" --repo "$GITHUB_REPOSITORY" --clobber HussCafe.dmg payload/HussCafe-macos.zip
           python3 - "$v" <<'EOF'
           import hashlib, json, os, sys
           data = open("payload/HussCafe-macos.zip", "rb").read()
