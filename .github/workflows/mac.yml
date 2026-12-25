@@ -1,7 +1,7 @@
 name: Mac
 # Started by publish.yml when a version is out for Windows, or by hand. GitHub often has no Mac free, and drops jobs that
 # wait for more than 15 minutes. This runs on its own, started by GitHub's bot, so that a dropped job mails nobody:
-# it just tries again. If the game itself fails on a Mac, an issue is made, and that does mail the owner.
+# it just tries again. If it fails twice in a row, an issue is made, and that does mail the owner.
 on:
   workflow_dispatch:
     inputs:
@@ -13,6 +13,10 @@ on:
       attempt:
         type: string
         default: "1"
+      failed:
+        description: whether the attempt before this one went wrong
+        type: string
+        default: "no"
 permissions:
   contents: write
   actions: write
@@ -37,7 +41,7 @@ jobs:
         run: |
           curl -sfL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json" -o now.json || echo '{}' > now.json
           cat now.json
-          if [ "${{ inputs.branch }}" = incoming ] && grep -q '"macos"' now.json && grep -qF "\"$(cat payload/version.txt)\"" now.json; then echo "done=yes" >> "$GITHUB_OUTPUT"; fi
+          if [ "${{ inputs.branch }}" = incoming ] && [ "${{ inputs.failed }}" = no ] && grep -q '"macos"' now.json && grep -qF "\"$(cat payload/version.txt)\"" now.json; then echo "done=yes" >> "$GITHUB_OUTPUT"; fi
       - name: Start and update
         if: steps.look.outputs.done != 'yes'
         run: |
@@ -80,13 +84,23 @@ jobs:
           ditto -x -k payload/HussCafe-macos.zip box
           ln -s /Applications box/Applications
           cp box/HussCafe.app/Contents/Resources/icon.icns box/.VolumeIcon.icns
-          for i in 1 2 3; do hdiutil create -volname HussCafe -srcfolder box -ov -format UDRW raw.dmg && break; sleep 5; done
-          # The disk gets the icon of the game too. Without it is no disaster.
-          mkdir disk
-          hdiutil attach raw.dmg -nobrowse -mountpoint "$PWD/disk"
-          SetFile -a C disk && GetFileInfo -a disk || true
-          for i in 1 2 3 4 5; do hdiutil detach "$PWD/disk" && break; sleep 3; done
-          hdiutil convert raw.dmg -format UDZO -ov -o HussCafe.dmg
+          # The disk gets the icon of the game too. That takes a detour with a disk that can be written to.
+          with_icon() {
+            hdiutil create -volname HussCafe -srcfolder box -ov -format UDRW raw.dmg || return 1
+            mkdir -p disk
+            dev=$(hdiutil attach raw.dmg -nobrowse -mountpoint "$PWD/disk" | awk 'NR == 1 { print $1 }')
+            SetFile -a C disk
+            sync
+            # By device: a disk that is busy can be gone from its folder and still be there. macOS likes to look into new disks.
+            for i in $(seq 10); do sleep 2; hdiutil detach "$dev" && break; done
+            hdiutil info | grep -q "^$dev" && hdiutil detach "$dev" -force
+            for i in 1 2 3; do hdiutil convert raw.dmg -format UDZO -ov -o HussCafe.dmg && return 0; sleep 5; done
+            return 1
+          }
+          if ! with_icon; then
+            echo "Without the icon then"
+            for i in 1 2 3; do hdiutil create -volname HussCafe -srcfolder box -ov -format UDZO HussCafe.dmg && break; sleep 5; done
+          fi
           hdiutil verify HussCafe.dmg
           ls -l HussCafe.dmg
       - name: Send it to Mac players
@@ -115,6 +129,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       BRANCH: ${{ inputs.branch }}
       ATTEMPT: ${{ inputs.attempt }}
+      FAILED: ${{ inputs.failed }}
     steps:
       - name: Try again, or tell what is wrong
         run: |
@@ -123,13 +138,17 @@ jobs:
           echo "$results"
           run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           tell() { gh api "repos/$GITHUB_REPOSITORY/issues" -f title="$1" -f body="$2 $run" -f "assignees[]=$GITHUB_REPOSITORY_OWNER" -q .html_url; }
-          if grep -qE 'failure|timed_out' <<< "$results"; then
+          again() { gh workflow run mac.yml --repo "$GITHUB_REPOSITORY" --ref main -f branch="$BRANCH" -f attempt=$((ATTEMPT + 1)) -f failed="$1"; }
+          if grep -qE 'failure|timed_out' <<< "$results" && [ "$FAILED" = no ]; then
+            echo "It went wrong. When that happens twice in a row it is no accident"
+            again yes
+          elif grep -qE 'failure|timed_out' <<< "$results"; then
             tell "The Mac version has a problem" "Installing or updating went wrong on a Mac. Players on Windows are not affected."
           elif grep -q success <<< "$results"; then
             echo "Fine"
           elif [ "$ATTEMPT" -lt 8 ]; then
             echo "No Mac was free, once more"
-            gh workflow run mac.yml --repo "$GITHUB_REPOSITORY" --ref main -f branch="$BRANCH" -f attempt=$((ATTEMPT + 1))
+            again "$FAILED"
           else
             tell "No Mac was free for the new version" "It was tried $ATTEMPT times. Players on a Mac still have the version before."
           fi
