@@ -6,7 +6,7 @@ on:
     branches: [incoming, incoming-test]
 permissions:
   contents: write
-concurrency: publish
+concurrency: ${{ github.ref }}
 jobs:
   windows:
     runs-on: windows-latest
@@ -110,14 +110,27 @@ jobs:
           for i in 1 2 3; do hdiutil create -volname HussCafe -srcfolder box -ov -format UDZO HussCafe.dmg && break; sleep 5; done
           hdiutil verify HussCafe.dmg
           ls -l HussCafe.dmg
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dmg
-          path: HussCafe.dmg
-          retention-days: 1
+      - name: Send it to Mac players
+        if: github.ref == 'refs/heads/incoming'
+        run: |
+          set -euo pipefail
+          v=$(cat payload/version.txt)
+          # The Windows job makes the release. No Mac player gets anything before that.
+          for i in $(seq 40); do gh release view "v$v" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && break; sleep 15; done
+          gh release upload "v$v" --repo "$GITHUB_REPOSITORY" --clobber HussCafe.dmg payload/HussCafe-macos.zip
+          gh release download "v$v" --repo "$GITHUB_REPOSITORY" --pattern latest.json --clobber
+          python3 - "$v" <<'EOF'
+          import hashlib, json, os, sys
+          data = open("payload/HussCafe-macos.zip", "rb").read()
+          feed = json.load(open("latest.json"))
+          feed["macos"] = {"url": "https://github.com/%s/releases/download/v%s/HussCafe-macos.zip" % (os.environ["GITHUB_REPOSITORY"], sys.argv[1]), "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+          json.dump(feed, open("latest.json", "w"))
+          EOF
+          cat latest.json
+          gh release upload "v$v" --repo "$GITHUB_REPOSITORY" --clobber latest.json
   publish:
-    # Not on a Mac: there can be a long queue for those.
-    needs: [windows, mac]
+    # Does not wait for the Mac: there can be a long queue for those.
+    needs: windows
     if: github.ref == 'refs/heads/incoming'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -125,17 +138,13 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          name: dmg
-      - name: Send it to everybody
+      - name: Send it to Windows players
         run: |
           set -euo pipefail
           v=$(cat payload/version.txt)
-          base="https://github.com/$GITHUB_REPOSITORY/releases/download/v$v"
-          part() { printf '{"url":"%s/%s","size":%s,"sha256":"%s"}' "$base" "$1" "$(stat -c %s "payload/$1")" "$(sha256sum "payload/$1" | cut -d' ' -f1)"; }
-          printf '{"version":"%s","windows":%s,"macos":%s}\n' "$v" "$(part HussCafe-Setup.exe)" "$(part HussCafe-macos.zip)" > latest.json
+          f=payload/HussCafe-Setup.exe
+          printf '{"version":"%s","windows":{"url":"%s","size":%s,"sha256":"%s"}}\n' "$v" "https://github.com/$GITHUB_REPOSITORY/releases/download/v$v/HussCafe-Setup.exe" "$(stat -c %s $f)" "$(sha256sum $f | cut -d' ' -f1)" > latest.json
           python3 -m json.tool latest.json
           # Hidden until every file is there.
-          gh release create "v$v" --repo "$GITHUB_REPOSITORY" --target main --draft --title "HussCafe $v" --notes "Windows: HussCafe-Setup.exe. Mac: HussCafe.dmg. The other files are for automatic updates." payload/HussCafe-Setup.exe HussCafe.dmg payload/HussCafe-macos.zip latest.json
+          gh release create "v$v" --repo "$GITHUB_REPOSITORY" --target main --draft --title "HussCafe $v" --notes "Windows: HussCafe-Setup.exe. Mac: HussCafe.dmg. The other files are for automatic updates." $f latest.json
           gh release edit "v$v" --repo "$GITHUB_REPOSITORY" --draft=false --latest
