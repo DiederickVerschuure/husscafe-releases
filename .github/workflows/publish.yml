@@ -96,10 +96,13 @@ jobs:
           game=$!
           for i in $(seq 90); do kill -0 $game 2>/dev/null || break; sleep 1; done
           if kill -0 $game 2>/dev/null; then cat game.log; echo "The game did not close for the update"; exit 1; fi
-          for i in $(seq 60); do [ -d "$app" ] && [ ! -e "$app/before" ] && pgrep -x HussCafe >/dev/null && break; sleep 1; done
+          # The Intel Macs here are virtual, and their pretend graphics card makes the game quit after 3 seconds. So it only has to come back.
+          back=no
+          for i in $(seq 300); do [ -d "$app" ] && [ ! -e "$app/before" ] && pgrep -x HussCafe >/dev/null && back=yes && break; sleep 0.2; done
           [ ! -e "$app/before" ] || { echo "The app was not replaced"; exit 1; }
-          pgrep -x HussCafe || { echo "The game did not come back after the update"; exit 1; }
-          pkill -x HussCafe; sleep 2
+          [ $back = yes ] || { echo "The game did not come back after the update"; exit 1; }
+          pkill -x HussCafe || true
+          sleep 2
           now=$(defaults read "$app/Contents/Info" CFBundleShortVersionString)
           echo "After the update: $now"
           [ "$now" = "$(cat payload/version.txt)" ]
