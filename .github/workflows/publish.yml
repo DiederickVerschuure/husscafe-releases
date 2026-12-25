@@ -1,11 +1,13 @@
 name: Publish
 # tools/release.sh in the game's repository pushes a build to the branch "incoming". It is installed and updated for
-# real on Windows and a Mac, and only then goes out to everybody. The branch "incoming-test" stops before that.
+# real on Windows, and only then goes out. After that mac.yml does the same for Macs, which can take a while.
+# The branch "incoming-test" only tests.
 on:
   push:
     branches: [incoming, incoming-test]
 permissions:
   contents: write
+  actions: write
 concurrency: ${{ github.ref }}
 jobs:
   windows:
@@ -69,88 +71,7 @@ jobs:
           if (Test-Path "$dir\HussCafe.exe") { throw 'Uninstalling left the game behind' }
           # Not the code of gh, which fails when there is no release yet.
           exit 0
-  mac:
-    # Either kind can have such a queue that jobs are dropped. The first one that gets its turn sends the game out.
-    strategy:
-      fail-fast: false
-      matrix:
-        kind: [macos-15-intel, macos-15]
-    runs-on: ${{ matrix.kind }}
-    timeout-minutes: 25
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v5
-      - name: Start and update
-        run: |
-          set -euo pipefail
-          zip="$PWD/payload/HussCafe-macos.zip"
-          mkdir old feed
-          gh release download --repo "$GITHUB_REPOSITORY" --pattern HussCafe-macos.zip --dir old 2>/dev/null || cp "$zip" old/
-          ditto -x -k old/HussCafe-macos.zip /Applications
-          app=/Applications/HussCafe.app
-          codesign --verify --deep --strict "$app"
-          touch "$app/before"
-          cp "$zip" feed/game.zip
-          printf '{"version":"99.0.0","macos":{"url":"http://127.0.0.1:8123/game.zip","size":%s,"sha256":"%s"}}' "$(stat -f %z "$zip")" "$(shasum -a 256 "$zip" | cut -d' ' -f1)" > feed/latest.json
-          python3 -m http.server 8123 --bind 127.0.0.1 --directory feed &
-          # The game looks only once, so the server has to be there first.
-          curl -sf --retry 30 --retry-delay 1 --retry-all-errors -o /dev/null http://127.0.0.1:8123/latest.json
-          "$app/Contents/MacOS/HussCafe" --headless --log-file "$PWD/game.log" -- --update-feed=http://127.0.0.1:8123/latest.json &
-          game=$!
-          for i in $(seq 90); do kill -0 $game 2>/dev/null || break; sleep 1; done
-          if kill -0 $game 2>/dev/null; then cat game.log; echo "The game did not close for the update"; exit 1; fi
-          # The Intel Macs here are virtual, and their pretend graphics card makes the game quit after 3 seconds. So it only has to come back.
-          back=no
-          for i in $(seq 300); do [ -d "$app" ] && [ ! -e "$app/before" ] && pgrep -x HussCafe >/dev/null && back=yes && break; sleep 0.2; done
-          [ ! -e "$app/before" ] || { echo "The app was not replaced"; exit 1; }
-          [ $back = yes ] || { echo "The game did not come back after the update"; exit 1; }
-          pkill -x HussCafe || true
-          sleep 2
-          ls -l "$app/Contents/Resources"
-          now=$(defaults read "$app/Contents/Info" CFBundleShortVersionString)
-          echo "After the update: $now"
-          [ "$now" = "$(cat payload/version.txt)" ]
-          codesign --verify --deep --strict "$app"
-          "$app/Contents/MacOS/HussCafe" --headless --quit-after 200 --log-file "$PWD/new.log"
-          ! grep "SCRIPT ERROR" new.log
-      - name: Make the disk image
-        run: |
-          set -euo pipefail
-          mkdir box
-          ditto -x -k payload/HussCafe-macos.zip box
-          ln -s /Applications box/Applications
-          cp box/HussCafe.app/Contents/Resources/icon.icns box/.VolumeIcon.icns
-          for i in 1 2 3; do hdiutil create -volname HussCafe -srcfolder box -ov -format UDRW raw.dmg && break; sleep 5; done
-          # The disk gets the icon of the game too. Without it is no disaster.
-          mkdir disk
-          hdiutil attach raw.dmg -nobrowse -mountpoint "$PWD/disk"
-          SetFile -a C disk && GetFileInfo -a disk || true
-          for i in 1 2 3 4 5; do hdiutil detach "$PWD/disk" && break; sleep 3; done
-          hdiutil convert raw.dmg -format UDZO -ov -o HussCafe.dmg
-          hdiutil verify HussCafe.dmg
-          ls -l HussCafe.dmg
-      - name: Send it to Mac players
-        if: github.ref == 'refs/heads/incoming'
-        run: |
-          set -euo pipefail
-          v=$(cat payload/version.txt)
-          # The Windows job makes the release. No Mac player gets anything before that.
-          for i in $(seq 40); do gh release view "v$v" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && break; sleep 15; done
-          gh release download "v$v" --repo "$GITHUB_REPOSITORY" --pattern latest.json --clobber
-          if grep -q macos latest.json; then echo "$v is already out for Macs"; exit; fi
-          gh release upload "v$v" --repo "$GITHUB_REPOSITORY" --clobber HussCafe.dmg payload/HussCafe-macos.zip
-          python3 - "$v" <<'EOF'
-          import hashlib, json, os, sys
-          data = open("payload/HussCafe-macos.zip", "rb").read()
-          feed = json.load(open("latest.json"))
-          feed["macos"] = {"url": "https://github.com/%s/releases/download/v%s/HussCafe-macos.zip" % (os.environ["GITHUB_REPOSITORY"], sys.argv[1]), "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
-          json.dump(feed, open("latest.json", "w"))
-          EOF
-          cat latest.json
-          gh release upload "v$v" --repo "$GITHUB_REPOSITORY" --clobber latest.json
   publish:
-    # Does not wait for the Mac: there can be a long queue for those.
     needs: windows
     if: github.ref == 'refs/heads/incoming'
     runs-on: ubuntu-latest
@@ -172,3 +93,12 @@ jobs:
           # Hidden until every file is there.
           gh release create "v$v" --repo "$GITHUB_REPOSITORY" --target main --draft --title "HussCafe $v" --notes "Windows: HussCafe-Setup.exe. Mac: HussCafe.dmg. The other files are for automatic updates." $f latest.json $(ls HussCafe.dmg HussCafe-macos.zip 2>/dev/null || true)
           gh release edit "v$v" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+  start-mac:
+    needs: [windows, publish]
+    if: ${{ !cancelled() && needs.windows.result == 'success' && needs.publish.result != 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: gh workflow run mac.yml --repo "$GITHUB_REPOSITORY" --ref main -f branch="$GITHUB_REF_NAME"
