@@ -1,0 +1,122 @@
+name: Publish
+# tools/release.sh in the game's repository pushes a build to the branch "incoming". It is installed and updated for
+# real on Windows and a Mac, and only then goes out to everybody. The branch "incoming-test" stops before that.
+on:
+  push:
+    branches: [incoming, incoming-test]
+permissions:
+  contents: write
+concurrency: publish
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install, start, update and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $version = (Get-Content payload/version.txt).Trim()
+          $dir = "$env:LOCALAPPDATA\Programs\HussCafe"
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HussCafe'
+          $new = (Resolve-Path payload/HussCafe-Setup.exe).Path
+
+          # The update starts from what players have now, if there is anything.
+          mkdir old | Out-Null
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern HussCafe-Setup.exe --dir old 2>$null
+          $first = if (Test-Path old/HussCafe-Setup.exe) { (Resolve-Path old/HussCafe-Setup.exe).Path } else { $new }
+          Start-Process $first -ArgumentList '/S' -Wait
+          foreach ($f in "$dir\HussCafe.exe", "$dir\Uninstall.exe", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\HussCafe.lnk") {
+            if (-not (Test-Path $f)) { throw "Missing: $f" }
+          }
+          echo "Installed: $((Get-ItemProperty $key).DisplayVersion)"
+
+          Set-ItemProperty $key DisplayVersion 'before'
+          $hash = (Get-FileHash $new -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $new).Length
+          mkdir feed | Out-Null
+          Copy-Item $new feed/setup.exe
+          @{ version = '99.0.0'; windows = @{ url = 'http://127.0.0.1:8123/setup.exe'; size = $size; sha256 = $hash } } | ConvertTo-Json | Set-Content feed/latest.json
+          $server = Start-Process python -ArgumentList '-m','http.server','8123','--bind','127.0.0.1','--directory','feed' -PassThru
+          Start-Sleep 3
+          $game = Start-Process "$dir\HussCafe.exe" -ArgumentList '--headless','--log-file',"$pwd\game.log",'--','--update-feed=http://127.0.0.1:8123/latest.json' -PassThru
+          if (-not $game.WaitForExit(120000)) { Get-Content game.log; throw 'The game did not close for the update' }
+          for ($i = 0; $i -lt 90; $i++) {
+            $now = (Get-ItemProperty $key).DisplayVersion
+            if ($now -ne 'before' -and (Get-Process HussCafe -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep 1
+          }
+          Get-Content game.log
+          echo "After the update: $now"
+          if ($now -ne $version) { throw "Expected $version" }
+          if (-not (Get-Process HussCafe -ErrorAction SilentlyContinue)) { throw 'The game did not come back after the update' }
+          Stop-Process -Name HussCafe -Force
+          Stop-Process $server -Force
+          Start-Sleep 2
+
+          # The new version starts too.
+          $game = Start-Process "$dir\HussCafe.exe" -ArgumentList '--headless','--quit-after','200','--log-file',"$pwd\new.log" -PassThru
+          if (-not $game.WaitForExit(60000)) { throw 'The new version hangs' }
+          Get-Content new.log
+          if (Select-String -Path new.log -Pattern 'SCRIPT ERROR' -Quiet) { throw 'The new version has script errors' }
+
+          Start-Process "$dir\Uninstall.exe" -ArgumentList '/S' -Wait
+          for ($i = 0; $i -lt 30 -and (Test-Path "$dir\HussCafe.exe"); $i++) { Start-Sleep 1 }
+          if (Test-Path "$dir\HussCafe.exe") { throw 'Uninstalling left the game behind' }
+  mac:
+    needs: windows
+    runs-on: macos-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start and update
+        run: |
+          set -euo pipefail
+          zip="$PWD/payload/HussCafe-macos.zip"
+          mkdir old feed box
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern HussCafe-macos.zip --dir old 2>/dev/null || cp "$zip" old/
+          ditto -x -k old/HussCafe-macos.zip /Applications
+          app=/Applications/HussCafe.app
+          codesign --verify --deep --strict "$app"
+          touch "$app/before"
+          cp "$zip" feed/game.zip
+          printf '{"version":"99.0.0","macos":{"url":"http://127.0.0.1:8123/game.zip","size":%s,"sha256":"%s"}}' "$(stat -f %z "$zip")" "$(shasum -a 256 "$zip" | cut -d' ' -f1)" > feed/latest.json
+          python3 -m http.server 8123 --bind 127.0.0.1 --directory feed &
+          sleep 3
+          "$app/Contents/MacOS/HussCafe" --headless --log-file "$PWD/game.log" -- --update-feed=http://127.0.0.1:8123/latest.json || true
+          for i in $(seq 60); do [ -d "$app" ] && [ ! -e "$app/before" ] && pgrep -x HussCafe >/dev/null && break; sleep 1; done
+          [ ! -e "$app/before" ] || { echo "The app was not replaced"; exit 1; }
+          pgrep -x HussCafe || { echo "The game did not come back after the update"; exit 1; }
+          pkill -x HussCafe; sleep 2
+          now=$(defaults read "$app/Contents/Info" CFBundleShortVersionString)
+          echo "After the update: $now"
+          [ "$now" = "$(cat payload/version.txt)" ]
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/HussCafe" --headless --quit-after 200 --log-file "$PWD/new.log"
+          ! grep "SCRIPT ERROR" new.log
+      - name: Make the disk image
+        run: |
+          set -euo pipefail
+          ditto -x -k payload/HussCafe-macos.zip box
+          ln -s /Applications box/Applications
+          for i in 1 2 3; do hdiutil create -volname HussCafe -srcfolder box -ov -format UDZO HussCafe.dmg && break; sleep 5; done
+          hdiutil verify HussCafe.dmg
+          ls -l HussCafe.dmg
+      - name: Send it to everybody
+        if: github.ref == 'refs/heads/incoming'
+        run: |
+          set -euo pipefail
+          v=$(cat payload/version.txt)
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/v$v"
+          part() { printf '{"url":"%s/%s","size":%s,"sha256":"%s"}' "$base" "$1" "$(stat -f %z "payload/$1")" "$(shasum -a 256 "payload/$1" | cut -d' ' -f1)"; }
+          printf '{"version":"%s","windows":%s,"macos":%s}\n' "$v" "$(part HussCafe-Setup.exe)" "$(part HussCafe-macos.zip)" > latest.json
+          python3 -m json.tool latest.json
+          # Hidden until every file is there.
+          gh release create "v$v" --repo "$GITHUB_REPOSITORY" --target main --draft --title "HussCafe $v" --notes "Windows: HussCafe-Setup.exe. Mac: HussCafe.dmg. The other files are for automatic updates." payload/HussCafe-Setup.exe HussCafe.dmg payload/HussCafe-macos.zip latest.json
+          gh release edit "v$v" --repo "$GITHUB_REPOSITORY" --draft=false --latest
