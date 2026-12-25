@@ -101,14 +101,6 @@ jobs:
           codesign --verify --deep --strict "$app"
           "$app/Contents/MacOS/HussCafe" --headless --quit-after 200 --log-file "$PWD/new.log"
           ! grep "SCRIPT ERROR" new.log
-  publish:
-    needs: [windows, mac]
-    runs-on: macos-latest
-    timeout-minutes: 15
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v5
       - name: Make the disk image
         run: |
           set -euo pipefail
@@ -118,13 +110,30 @@ jobs:
           for i in 1 2 3; do hdiutil create -volname HussCafe -srcfolder box -ov -format UDZO HussCafe.dmg && break; sleep 5; done
           hdiutil verify HussCafe.dmg
           ls -l HussCafe.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmg
+          path: HussCafe.dmg
+          retention-days: 1
+  publish:
+    # Not on a Mac: there can be a long queue for those.
+    needs: [windows, mac]
+    if: github.ref == 'refs/heads/incoming'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: dmg
       - name: Send it to everybody
-        if: github.ref == 'refs/heads/incoming'
         run: |
           set -euo pipefail
           v=$(cat payload/version.txt)
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/v$v"
-          part() { printf '{"url":"%s/%s","size":%s,"sha256":"%s"}' "$base" "$1" "$(stat -f %z "payload/$1")" "$(shasum -a 256 "payload/$1" | cut -d' ' -f1)"; }
+          part() { printf '{"url":"%s/%s","size":%s,"sha256":"%s"}' "$base" "$1" "$(stat -c %s "payload/$1")" "$(sha256sum "payload/$1" | cut -d' ' -f1)"; }
           printf '{"version":"%s","windows":%s,"macos":%s}\n' "$v" "$(part HussCafe-Setup.exe)" "$(part HussCafe-macos.zip)" > latest.json
           python3 -m json.tool latest.json
           # Hidden until every file is there.
