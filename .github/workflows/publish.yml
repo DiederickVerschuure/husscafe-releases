@@ -42,7 +42,7 @@ jobs:
           Copy-Item $new feed/setup.exe
           @{ version = '99.0.0'; windows = @{ url = 'http://127.0.0.1:8123/setup.exe'; size = $size; sha256 = $hash } } | ConvertTo-Json | Set-Content feed/latest.json
           $server = Start-Process python -ArgumentList '-m','http.server','8123','--bind','127.0.0.1','--directory','feed' -PassThru
-          Start-Sleep 3
+          for ($i = 0; $i -lt 30; $i++) { try { Invoke-WebRequest http://127.0.0.1:8123/latest.json | Out-Null; break } catch { Start-Sleep 1 } }
           $game = Start-Process "$dir\HussCafe.exe" -ArgumentList '--headless','--log-file',"$pwd\game.log",'--','--update-feed=http://127.0.0.1:8123/latest.json' -PassThru
           if (-not $game.WaitForExit(120000)) { Get-Content game.log; throw 'The game did not close for the update' }
           for ($i = 0; $i -lt 90; $i++) {
@@ -90,8 +90,12 @@ jobs:
           cp "$zip" feed/game.zip
           printf '{"version":"99.0.0","macos":{"url":"http://127.0.0.1:8123/game.zip","size":%s,"sha256":"%s"}}' "$(stat -f %z "$zip")" "$(shasum -a 256 "$zip" | cut -d' ' -f1)" > feed/latest.json
           python3 -m http.server 8123 --bind 127.0.0.1 --directory feed &
-          sleep 3
-          "$app/Contents/MacOS/HussCafe" --headless --log-file "$PWD/game.log" -- --update-feed=http://127.0.0.1:8123/latest.json || true
+          # The game looks only once, so the server has to be there first.
+          curl -sf --retry 30 --retry-delay 1 --retry-all-errors -o /dev/null http://127.0.0.1:8123/latest.json
+          "$app/Contents/MacOS/HussCafe" --headless --log-file "$PWD/game.log" -- --update-feed=http://127.0.0.1:8123/latest.json &
+          game=$!
+          for i in $(seq 90); do kill -0 $game 2>/dev/null || break; sleep 1; done
+          if kill -0 $game 2>/dev/null; then cat game.log; echo "The game did not close for the update"; exit 1; fi
           for i in $(seq 60); do [ -d "$app" ] && [ ! -e "$app/before" ] && pgrep -x HussCafe >/dev/null && break; sleep 1; done
           [ ! -e "$app/before" ] || { echo "The app was not replaced"; exit 1; }
           pgrep -x HussCafe || { echo "The game did not come back after the update"; exit 1; }
