@@ -1,3 +1,5 @@
+<img src="logo.png" alt="HussCafe" width="360">
+
 # HussCafe
 
 A medieval restaurant game to play with friends. This page only holds the finished game.

@@ -103,6 +103,7 @@ jobs:
           [ $back = yes ] || { echo "The game did not come back after the update"; exit 1; }
           pkill -x HussCafe || true
           sleep 2
+          ls -l "$app/Contents/Resources"
           now=$(defaults read "$app/Contents/Info" CFBundleShortVersionString)
           echo "After the update: $now"
           [ "$now" = "$(cat payload/version.txt)" ]
@@ -115,7 +116,14 @@ jobs:
           mkdir box
           ditto -x -k payload/HussCafe-macos.zip box
           ln -s /Applications box/Applications
-          for i in 1 2 3; do hdiutil create -volname HussCafe -srcfolder box -ov -format UDZO HussCafe.dmg && break; sleep 5; done
+          cp box/HussCafe.app/Contents/Resources/icon.icns box/.VolumeIcon.icns
+          for i in 1 2 3; do hdiutil create -volname HussCafe -srcfolder box -ov -format UDRW raw.dmg && break; sleep 5; done
+          # The disk gets the icon of the game too. Without it is no disaster.
+          mkdir disk
+          hdiutil attach raw.dmg -nobrowse -mountpoint disk
+          SetFile -a C disk && GetFileInfo -a disk || true
+          for i in 1 2 3 4 5; do hdiutil detach disk && break; sleep 3; done
+          hdiutil convert raw.dmg -format UDZO -ov -o HussCafe.dmg
           hdiutil verify HussCafe.dmg
           ls -l HussCafe.dmg
       - name: Send it to Mac players
